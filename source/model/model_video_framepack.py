@@ -18,6 +18,7 @@ from ..dataset.dataset_images import DatasetImagesCfg
 from ..evaluation.benchmarker import Benchmarker
 from ..image_io import encode_videos
 from ..layout import add_label, hcat
+from ..profiling import record_nvtx
 from .model import ConfigurableModel, TestStepMetadata, TrainStepOutput, VisStepOutput
 from .model_autoencoder import Decoder, load_decoder
 
@@ -83,6 +84,7 @@ class ModelVideoFramePackCfg(LevelsCfg):
         return self.num_denoised_frames + sum(self.num_context_frames)
 
 
+@record_nvtx("framepack/get_decoding_indices")
 def get_decoding_indices(
     x: Float[Tensor, "batch frame channel height width"],
     level: int,
@@ -135,14 +137,18 @@ class DiTWrapper(nn.Module):
         t: Float[Tensor, "batch frame"],
         actions: Float[Tensor, "batch frame action_channel"],
     ) -> Float[Tensor, "batch denoised_frame channel height width"]:
-        x, t, actions, indices = self.make_tokens(x, t, actions)
-        x, c = self.dit(x, indices, t, actions)
+        with record_nvtx("framepack/dit_wrapper_forward"):
+            x, t, actions, indices = self.make_tokens(x, t, actions)
+            with record_nvtx("framepack/dit_forward"):
+                x, c = self.dit(x, indices, t, actions)
 
-        # Extract the tokens that correspond to the denoised frames and unpatchify them.
-        nd = self.cfg.base_num_tokens * self.cfg.num_denoised_frames
-        x = self.unpatchify.forward(x[:, -nd:], c[:, -nd:])
-        h, w = self.cfg.latent_shape
-        return rearrange(x, "b (f h w) c -> b f c h w", h=h, w=w)
+            # Extract the tokens that correspond to the denoised frames and unpatchify
+            # them.
+            with record_nvtx("framepack/unpatchify_denoised"):
+                nd = self.cfg.base_num_tokens * self.cfg.num_denoised_frames
+                x = self.unpatchify.forward(x[:, -nd:], c[:, -nd:])
+                h, w = self.cfg.latent_shape
+                return rearrange(x, "b (f h w) c -> b f c h w", h=h, w=w)
 
     def make_indices(
         self,
@@ -172,52 +178,67 @@ class DiTWrapper(nn.Module):
         Float[Tensor, "batch token action_channel"],  # actions
         Int[Tensor, "batch token flhw=4"],  # indices
     ]:
-        offset_f = 0
-        all_x = []
-        all_t = []
-        all_actions = []
-        all_indices = []
+        with record_nvtx("framepack/make_tokens"):
+            offset_f = 0
+            all_x = []
+            all_t = []
+            all_actions = []
+            all_indices = []
 
-        # Define the specification for patchification.
-        specification = list(reversed(list(enumerate(self.cfg.num_context_frames))))
-        specification.append((0, self.cfg.num_denoised_frames))
-        assert sum([f for _, f in specification]) == x.shape[1]
+            # Define the specification for patchification.
+            specification = list(reversed(list(enumerate(self.cfg.num_context_frames))))
+            specification.append((0, self.cfg.num_denoised_frames))
+            assert sum([f for _, f in specification]) == x.shape[1]
 
-        # Tokenize everything with varying patchify kernels.
-        for level, num_frames in specification:
-            x_level = x[:, offset_f : offset_f + num_frames]
-            t_level = t[:, offset_f : offset_f + num_frames]
-            actions_level = actions[:, offset_f : offset_f + num_frames]
+            # Tokenize everything with varying patchify kernels.
+            for level, num_frames in specification:
+                with record_nvtx(
+                    f"framepack/make_tokens_level level={level} frames={num_frames}"
+                ):
+                    x_level = x[:, offset_f : offset_f + num_frames]
+                    t_level = t[:, offset_f : offset_f + num_frames]
+                    actions_level = actions[:, offset_f : offset_f + num_frames]
 
-            # Create tokens for the given level.
-            x_level = rearrange(
-                x_level,
-                "b f c (h ph) (w pw) -> b f h w (c ph pw)",
-                ph=2**level,
-                pw=2**level,
-            )
-            x_level: Tensor = self.patchify[level](x_level)
-            b, f, h, w, _ = x_level.shape
-            x_level = rearrange(x_level, "b f h w c -> b (f h w) c")
+                    # Create tokens for the given level.
+                    x_level = rearrange(
+                        x_level,
+                        "b f c (h ph) (w pw) -> b f h w (c ph pw)",
+                        ph=2**level,
+                        pw=2**level,
+                    )
+                    x_level: Tensor = self.patchify[level](x_level)
+                    b, f, h, w, _ = x_level.shape
+                    x_level = rearrange(x_level, "b f h w c -> b (f h w) c")
 
-            # Repeat noise levels and actions so that we get one per token.
-            t_level = repeat(t_level, "b f -> b (f h w)", h=h, w=w)
-            actions_level = repeat(actions_level, "b f c -> b (f h w) c", h=h, w=w)
+                    # Repeat noise levels and actions so that we get one per token.
+                    t_level = repeat(t_level, "b f -> b (f h w)", h=h, w=w)
+                    actions_level = repeat(
+                        actions_level,
+                        "b f c -> b (f h w) c",
+                        h=h,
+                        w=w,
+                    )
 
-            # Record the level's tokens.
-            indices_level = self.make_indices((b, f, h, w), offset_f, level, x.device)
-            all_x.append(x_level)
-            all_t.append(t_level)
-            all_actions.append(actions_level)
-            all_indices.append(indices_level)
-            offset_f += num_frames
+                    # Record the level's tokens.
+                    indices_level = self.make_indices(
+                        (b, f, h, w),
+                        offset_f,
+                        level,
+                        x.device,
+                    )
+                    all_x.append(x_level)
+                    all_t.append(t_level)
+                    all_actions.append(actions_level)
+                    all_indices.append(indices_level)
+                    offset_f += num_frames
 
-        # Concatenate all of the inputs.
-        all_x = torch.cat(all_x, dim=1)
-        all_t = torch.cat(all_t, dim=1)
-        all_actions = torch.cat(all_actions, dim=1)
-        all_indices = torch.cat(all_indices, dim=1)
-        return all_x, all_t, all_actions, all_indices
+            # Concatenate all of the inputs.
+            with record_nvtx("framepack/concat_tokens"):
+                all_x = torch.cat(all_x, dim=1)
+                all_t = torch.cat(all_t, dim=1)
+                all_actions = torch.cat(all_actions, dim=1)
+                all_indices = torch.cat(all_indices, dim=1)
+            return all_x, all_t, all_actions, all_indices
 
 
 class ModelVideoFramePack(
@@ -257,75 +278,88 @@ class ModelVideoFramePack(
         Float[Tensor, "batch denoised_frame channel height width"],  # x_hat
         Float[Tensor, "batch denoised_frame channel height width"],  # eps_hat
     ]:
-        # Define the input.
-        alpha_t, sigma_t = self.noise_schedule.coefficients(t)
-        alpha_t = alpha_t[:, :, None, None, None]
-        sigma_t = sigma_t[:, :, None, None, None]
-        x_t = alpha_t * x + sigma_t * eps
+        with record_nvtx("framepack/denoise"):
+            # Define the input.
+            with record_nvtx("framepack/denoise_noise_schedule"):
+                alpha_t, sigma_t = self.noise_schedule.coefficients(t)
+                alpha_t = alpha_t[:, :, None, None, None]
+                sigma_t = sigma_t[:, :, None, None, None]
+                x_t = alpha_t * x + sigma_t * eps
 
-        # Get the model's prediction of V.
-        v_hat: Tensor = self.dit(x_t, t, actions)
+            # Get the model's prediction of V.
+            v_hat: Tensor = self.dit(x_t, t, actions)
 
-        # Trim everything else to only the denoised frames.
-        nd = self.cfg.num_denoised_frames
-        alpha_t = alpha_t[:, -nd:]
-        sigma_t = sigma_t[:, -nd:]
-        x_t = x_t[:, -nd:]
+            # Trim everything else to only the denoised frames.
+            nd = self.cfg.num_denoised_frames
+            alpha_t = alpha_t[:, -nd:]
+            sigma_t = sigma_t[:, -nd:]
+            x_t = x_t[:, -nd:]
 
-        # Convert the model's prediction of V to predictions of signal and noise.
-        x_hat = alpha_t * x_t - sigma_t * v_hat
-        eps_hat = alpha_t * v_hat + sigma_t * x_t
+            # Convert the model's prediction of V to predictions of signal and noise.
+            with record_nvtx("framepack/denoise_convert_prediction"):
+                x_hat = alpha_t * x_t - sigma_t * v_hat
+                eps_hat = alpha_t * v_hat + sigma_t * x_t
 
-        return x_hat.type(x.dtype), eps_hat.type(eps.dtype)
+            return x_hat.type(x.dtype), eps_hat.type(eps.dtype)
 
     def generate(
         self,
         batch: Batch,
         seed: int = 0,
     ) -> Float[Tensor, "batch frame channel height width"]:
-        # Figure out at which frame generation should start.
-        for block in self.cfg.blocks:
-            if block.context:
-                continue
-            required_context = block.frame_start
-            break
-        nd = self.cfg.num_denoised_frames
-        start = self.cfg.first_denoised_frame
-        num_rollout_steps = (self.cfg.test_num_frames - start) // nd
-        assert start >= required_context
+        with record_nvtx("framepack/generate"):
+            # Figure out at which frame generation should start.
+            for block in self.cfg.blocks:
+                if block.context:
+                    continue
+                required_context = block.frame_start
+                break
+            nd = self.cfg.num_denoised_frames
+            start = self.cfg.first_denoised_frame
+            num_rollout_steps = (self.cfg.test_num_frames - start) // nd
+            assert start >= required_context
 
-        # Create the initial sample by zeroing out everything that's not context.
-        x = batch["latents"].clone()
-        x[:, start:] = 0
-        eps = torch.empty_like(x)
-        eps.normal_(generator=torch.Generator(self.device).manual_seed(seed))
+            # Create the initial sample by zeroing out everything that's not context.
+            with record_nvtx("framepack/generate_init"):
+                x = batch["latents"].clone()
+                x[:, start:] = 0
+                eps = torch.empty_like(x)
+                eps.normal_(generator=torch.Generator(self.device).manual_seed(seed))
 
-        # Figure out how many evaluations will be needed.
-        total = self.cfg.sampling_steps * num_rollout_steps
+            # Figure out how many evaluations will be needed.
+            total = self.cfg.sampling_steps * num_rollout_steps
 
-        # Do the actual sampling.
-        progress = trange(total, desc="Sampling")
-        offset = start - required_context
-        for chunk_start in range(offset, offset + nd * num_rollout_steps, nd):
-            chunk_end = chunk_start + self.cfg.num_frames
-            x_chunk = x[:, chunk_start:chunk_end]
-            eps_chunk = eps[:, chunk_start:chunk_end]
-            actions_chunk = batch["actions"][:, chunk_start:chunk_end]
-            for t in torch.linspace(1, 0, self.cfg.sampling_steps):
-                x_hat, eps_hat = self.denoise(
-                    x_chunk,
-                    eps_chunk,
-                    actions_chunk,
-                    self.get_sampling_noise_levels(x_chunk, t.item()),
-                )
-                x_chunk[:, -nd:] = x_hat
-                eps_chunk[:, -nd:] = eps_hat
-                progress.update()
-            x[:, chunk_end - nd : chunk_end] = x_chunk[:, -nd:]
-            eps[:, chunk_end - nd : chunk_end] = eps_chunk[:, -nd:]
-        progress.close()
+            # Do the actual sampling.
+            progress = trange(total, desc="Sampling")
+            offset = start - required_context
+            for chunk_start in range(offset, offset + nd * num_rollout_steps, nd):
+                with record_nvtx(
+                    f"framepack/rollout_chunk chunk_start={chunk_start}"
+                ):
+                    chunk_end = chunk_start + self.cfg.num_frames
+                    x_chunk = x[:, chunk_start:chunk_end]
+                    eps_chunk = eps[:, chunk_start:chunk_end]
+                    actions_chunk = batch["actions"][:, chunk_start:chunk_end]
+                    for step_index, t in enumerate(
+                        torch.linspace(1, 0, self.cfg.sampling_steps)
+                    ):
+                        with record_nvtx(
+                            f"framepack/sampling_step step={step_index}"
+                        ):
+                            x_hat, eps_hat = self.denoise(
+                                x_chunk,
+                                eps_chunk,
+                                actions_chunk,
+                                self.get_sampling_noise_levels(x_chunk, t.item()),
+                            )
+                            x_chunk[:, -nd:] = x_hat
+                            eps_chunk[:, -nd:] = eps_hat
+                            progress.update()
+                    x[:, chunk_end - nd : chunk_end] = x_chunk[:, -nd:]
+                    eps[:, chunk_end - nd : chunk_end] = eps_chunk[:, -nd:]
+            progress.close()
 
-        return x
+            return x
 
     ############
     # Training #
@@ -344,36 +378,40 @@ class ModelVideoFramePack(
         return t
 
     def train_step(self, batch: Batch) -> TrainStepOutput:
-        x = batch["latents"]
-        eps = torch.randn_like(x)
+        with record_nvtx("framepack/train_step"):
+            x = batch["latents"]
+            eps = torch.randn_like(x)
 
-        # Defie the model's input.
-        t = self.get_training_noise_levels(x)
-        alpha_t, sigma_t = self.noise_schedule.coefficients(t)
-        alpha_t = alpha_t[:, :, None, None, None]
-        sigma_t = sigma_t[:, :, None, None, None]
-        x_t = alpha_t * x + sigma_t * eps
+            # Define the model's input.
+            with record_nvtx("framepack/train_noise_schedule"):
+                t = self.get_training_noise_levels(x)
+                alpha_t, sigma_t = self.noise_schedule.coefficients(t)
+                alpha_t = alpha_t[:, :, None, None, None]
+                sigma_t = sigma_t[:, :, None, None, None]
+                x_t = alpha_t * x + sigma_t * eps
 
-        # Get the model's prediction of V.
-        v_hat: Tensor = self.dit(x_t, t, batch["actions"])
+            # Get the model's prediction of V.
+            v_hat: Tensor = self.dit(x_t, t, batch["actions"])
 
-        # Compute a loss on the predicted V.
-        v = alpha_t * eps - sigma_t * x
+            # Compute a loss on the predicted V.
+            with record_nvtx("framepack/train_loss"):
+                v = alpha_t * eps - sigma_t * x
 
-        # Only compute a loss on the denoised tokens.
-        return F.mse_loss(v_hat, v[:, -self.cfg.num_denoised_frames :])
+                # Only compute a loss on the denoised tokens.
+                return F.mse_loss(v_hat, v[:, -self.cfg.num_denoised_frames :])
 
     #################
     # Visualization #
     #################
 
     def vis_step(self, batch: Batch) -> VisStepOutput:
-        images, videos, metrics = {}, {}, {}
+        with record_nvtx("framepack/vis_step"):
+            images, videos, metrics = {}, {}, {}
 
-        # Visualize generation with ground-truth actions.
-        videos["sample"] = self.vis_generation(batch)
+            # Visualize generation with ground-truth actions.
+            videos["sample"] = self.vis_generation(batch)
 
-        return VisStepOutput(images=images, metrics=metrics, videos=videos)
+            return VisStepOutput(images=images, metrics=metrics, videos=videos)
 
     def vis_generation(self, batch: Batch) -> tuple[bytes, ...]:
         logging.info("Visualizing generation")
@@ -421,18 +459,26 @@ class ModelVideoFramePack(
         results: tuple[BytesIO, ...],
         metadata: TestStepMetadata,
     ) -> None:
-        sample = self.generate(batch)
+        with record_nvtx("framepack/test_step"):
+            sample = self.generate(batch)
 
-        # Skip past the context frames and decode the sample.
-        sample = sample[:, self.cfg.first_denoised_frame :]
-        sample = self.decoder.decode_video(
-            rearrange(sample, "b f c h w -> b (f h w) c"),
-            get_decoding_indices(sample, 0, self.cfg.first_denoised_frame),
-            level=0,
-        )
+            # Skip past the context frames and decode the sample.
+            with record_nvtx("framepack/test_prepare_decode"):
+                sample = sample[:, self.cfg.first_denoised_frame :]
+                sample = self.decoder.decode_video(
+                    rearrange(sample, "b f c h w -> b (f h w) c"),
+                    get_decoding_indices(sample, 0, self.cfg.first_denoised_frame),
+                    level=0,
+                )
 
-        # Measure the video's quality and save it to disk.
-        self.benchmarker.benchmark(sample, tuple(batch["key"]), results, metadata)
+            # Measure the video's quality and save it to disk.
+            with record_nvtx("framepack/test_benchmark"):
+                self.benchmarker.benchmark(
+                    sample,
+                    tuple(batch["key"]),
+                    results,
+                    metadata,
+                )
 
     #############
     # Demo Code #
@@ -442,9 +488,10 @@ class ModelVideoFramePack(
         self,
         batch: Batch,
     ) -> Generator[tuple[Float[Tensor, "batch rgb=3 height width"], int], None, None]:
-        sample = self.generate(batch)
-        return self.decoder.decode_video(
-            rearrange(sample, "b f c h w -> b (f h w) c"),
-            get_decoding_indices(sample, 0, 0),
-            level=0,
-        )
+        with record_nvtx("framepack/demo_step"):
+            sample = self.generate(batch)
+            return self.decoder.decode_video(
+                rearrange(sample, "b f c h w -> b (f h w) c"),
+                get_decoding_indices(sample, 0, 0),
+                level=0,
+            )

@@ -13,6 +13,8 @@ from jaxtyping import Float, Shaped
 from PIL import Image
 from torch import Tensor
 
+from .profiling import record_nvtx
+
 
 def load_image(
     path: Path | str | BytesIO,
@@ -63,46 +65,62 @@ class VideoEncoder:
         self.bundles = []
 
     def add_frames(self, frames: Float[Tensor, "batch rgb=3 height width"]) -> None:
-        # Ensure that the height and width are divisible by 2.
-        b, _, h, w = frames.shape
-        frames = F.pad(frames, (0, w % 2, 0, h % 2, 0, 0, 0, 0), value=1)
-        _, _, h, w = frames.shape
+        with record_nvtx("video_encoder/add_frames"):
+            # Ensure that the height and width are divisible by 2.
+            b, _, h, w = frames.shape
+            frames = F.pad(frames, (0, w % 2, 0, h % 2, 0, 0, 0, 0), value=1)
+            _, _, h, w = frames.shape
 
-        # Lazily initialize the containers and streams.
-        if not self.bundles:
-            assert b > 0
-            for _ in range(b):
-                bytes_io = BytesIO()
-                container = av.open(bytes_io, "w", "mp4")
-                stream = container.add_stream("libx264", self.fps)
-                stream.width = w
-                stream.height = h
-                stream.pix_fmt = "yuv420p"
-                self.bundles.append(VideoEncoderBundle(bytes_io, container, stream))
+            # Lazily initialize the containers and streams.
+            if not self.bundles:
+                with record_nvtx("video_encoder/init_streams"):
+                    assert b > 0
+                    for _ in range(b):
+                        bytes_io = BytesIO()
+                        container = av.open(bytes_io, "w", "mp4")
+                        stream = container.add_stream("libx264", self.fps)
+                        stream.width = w
+                        stream.height = h
+                        stream.pix_fmt = "yuv420p"
+                        self.bundles.append(
+                            VideoEncoderBundle(bytes_io, container, stream)
+                        )
 
-        # Add the frames to their respective streams.
-        frames = rearrange(frames.detach(), "b c h w -> b h w c")
-        frames = (frames.clip(min=0, max=1) * 255).to(torch.uint8).cpu().numpy()
-        for batch_index, frame in enumerate(frames):
-            frame = av.VideoFrame.from_ndarray(frame, format="rgb24")
-            for packet in self.bundles[batch_index].stream.encode(frame):
-                self.bundles[batch_index].container.mux(packet)
+            # Add the frames to their respective streams.
+            with record_nvtx("video_encoder/tensor_to_numpy"):
+                frames = rearrange(frames.detach(), "b c h w -> b h w c")
+                frames = (frames.clip(min=0, max=1) * 255).to(torch.uint8).cpu().numpy()
+            for batch_index, frame in enumerate(frames):
+                with record_nvtx(f"video_encoder/encode_frame batch={batch_index}"):
+                    frame = av.VideoFrame.from_ndarray(frame, format="rgb24")
+                    for packet in self.bundles[batch_index].stream.encode(frame):
+                        self.bundles[batch_index].container.mux(packet)
 
     def result(self) -> tuple[bytes, ...]:
-        # Flush the streams.
-        for bundle in self.bundles:
-            for packet in bundle.stream.encode():
-                bundle.container.mux(packet)
-            bundle.container.close()
+        with record_nvtx("video_encoder/result"):
+            # Flush the streams.
+            for bundle in self.bundles:
+                for packet in bundle.stream.encode():
+                    bundle.container.mux(packet)
+                bundle.container.close()
 
-        return tuple(bundle.bytes_io.getvalue() for bundle in self.bundles)
+            return tuple(bundle.bytes_io.getvalue() for bundle in self.bundles)
 
 
 def encode_videos(
     videos: Iterable[Float[Tensor, "batch rgb=3 height width"]],
     fps: int = 20,
 ) -> tuple[bytes, ...]:
-    encoder = VideoEncoder(fps)
-    for video in videos:
-        encoder.add_frames(video)
-    return encoder.result()
+    with record_nvtx("video_encoder/encode_videos"):
+        encoder = VideoEncoder(fps)
+        iterator = iter(videos)
+        frame_index = 0
+        while True:
+            with record_nvtx(f"video_encoder/get_frame frame={frame_index}"):
+                try:
+                    video = next(iterator)
+                except StopIteration:
+                    break
+            encoder.add_frames(video)
+            frame_index += 1
+        return encoder.result()

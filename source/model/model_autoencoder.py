@@ -22,6 +22,7 @@ from ..image_io import encode_videos
 from ..layout import add_label, hcat, vcat
 from ..metric.metric_psnr import compute_psnr
 from ..optimizer import convert_to_buffer
+from ..profiling import record_nvtx
 from .model import (
     ConfigurableModel,
     Metrics,
@@ -50,6 +51,7 @@ class ModelAutoencoderCfg(LevelsCfg):
 ##################
 
 
+@record_nvtx("autoencoder/patchify")
 def patchify(
     images: Float[Tensor, "batch channel height width"],
     cfg: ModelAutoencoderCfg,
@@ -92,6 +94,7 @@ def patchify(
     return torch.cat(patches, dim=1), torch.cat(indices, dim=1)
 
 
+@record_nvtx("autoencoder/unpatchify")
 def unpatchify(
     tokens: Float[Tensor, "batch token channel patch_height patch_width"],
     cfg: ModelAutoencoderCfg,
@@ -168,33 +171,39 @@ class Encoder(nn.Module):
         x: Float[Tensor, "batch token rgb=3 patch_height patch_width"],
         indices: Int[Tensor, "batch token lhw=3"],
     ) -> Float[Tensor, "batch token channel"]:
-        x = rearrange(x, "b s c ph pw -> b s (c ph pw)")
-        x = self.patchify(x)
-        x = x + posemb_sincos_2d(indices[..., 1:], self.hidden_channels)
-        x = x + self.level_embedding(indices[:, :, 0])
-        x = self.transformer(x)
-        x = torch.tanh(self.bottleneck(x))
+        with record_nvtx("autoencoder/encoder_forward"):
+            x = rearrange(x, "b s c ph pw -> b s (c ph pw)")
+            x = self.patchify(x)
+            x = x + posemb_sincos_2d(indices[..., 1:], self.hidden_channels)
+            x = x + self.level_embedding(indices[:, :, 0])
+            with record_nvtx("autoencoder/encoder_transformer"):
+                x = self.transformer(x)
+            x = torch.tanh(self.bottleneck(x))
 
-        if self.cfg.variant == "cascaded":
-            # Ablation: Instead of using adaptive latents, just mean-pool the finest
-            # latent to create coarser latents.
-            (current,) = unpatchify(x[:, :, :, None, None], self.cfg, 1)
-            levels = [rearrange(current, "b c h w -> b (h w) c")]
-            for _ in range(1, self.cfg.available_num_levels):
-                current = reduce(
-                    current,
-                    "b c (h ph) (w pw) -> b c h w",
-                    "mean",
-                    ph=2,
-                    pw=2,
-                )
+            if self.cfg.variant == "cascaded":
+                with record_nvtx("autoencoder/encoder_cascaded_pool"):
+                    # Ablation: Instead of using adaptive latents, just mean-pool the
+                    # finest latent to create coarser latents.
+                    (current,) = unpatchify(x[:, :, :, None, None], self.cfg, 1)
+                    levels = [rearrange(current, "b c h w -> b (h w) c")]
+                    for _ in range(1, self.cfg.available_num_levels):
+                        current = reduce(
+                            current,
+                            "b c (h ph) (w pw) -> b c h w",
+                            "mean",
+                            ph=2,
+                            pw=2,
+                        )
 
-                # We detach the lower levels, since otherwise the encode and decoder can
-                # conspire to create adaptive latents through pooling. We effectively
-                # want a full-resolution encoder-decoder gradients, plus decoder-only
-                # gradients for the coarser levels.
-                levels.append(rearrange(current, "b c h w -> b (h w) c").detach())
-            x = torch.cat(levels, dim=1)
+                        # We detach the lower levels, since otherwise the encode and
+                        # decoder can conspire to create adaptive latents through
+                        # pooling. We effectively want a full-resolution
+                        # encoder-decoder gradients, plus decoder-only gradients for
+                        # the coarser levels.
+                        levels.append(
+                            rearrange(current, "b c h w -> b (h w) c").detach()
+                        )
+                    x = torch.cat(levels, dim=1)
 
         return x
 
@@ -233,13 +242,15 @@ class Decoder(nn.Module):
         indices: Int[Tensor, "batch token lhw=3"],
         level: Int[Tensor, " batch"],
     ) -> Float[Tensor, "batch token rgb=3 patch_height patch_width"]:
-        x = self.unbottleneck(x)
-        x = x + posemb_sincos_2d(indices[..., 1:], self.hidden_channels)
-        x = x + self.level_embedding(indices[:, :, 0])
-        x = self.transformer(x, self.level_embedding(level))
-        x = self.unpatchify(x)
-        ph, pw = self.cfg.patch_shape
-        return rearrange(x, "b s (c ph pw) -> b s c ph pw", ph=ph, pw=pw)
+        with record_nvtx("autoencoder/decoder_forward"):
+            x = self.unbottleneck(x)
+            x = x + posemb_sincos_2d(indices[..., 1:], self.hidden_channels)
+            x = x + self.level_embedding(indices[:, :, 0])
+            with record_nvtx("autoencoder/decoder_transformer"):
+                x = self.transformer(x, self.level_embedding(level))
+            x = self.unpatchify(x)
+            ph, pw = self.cfg.patch_shape
+            return rearrange(x, "b s (c ph pw) -> b s c ph pw", ph=ph, pw=pw)
 
     def decode_video(
         self,
@@ -251,30 +262,48 @@ class Decoder(nn.Module):
         device = x.device
 
         # Define a single frame's (l, h, w) indices.
-        b, _, c = x.shape
-        h, w = self.cfg.image_shape
-        dummy = torch.zeros((b, 3, h, w), device=device, dtype=torch.bfloat16)
-        _, frame_indices_lhw = patchify(dummy, self.cfg)
-        _, s, _ = frame_indices_lhw.shape
+        with record_nvtx(f"autoencoder/decode_video_setup level={level}"):
+            b, _, c = x.shape
+            h, w = self.cfg.image_shape
+            dummy = torch.zeros((b, 3, h, w), device=device, dtype=torch.bfloat16)
+            _, frame_indices_lhw = patchify(dummy, self.cfg)
+            _, s, _ = frame_indices_lhw.shape
 
-        # Decode one frame at a time.
-        index_f, index_l, _, _ = indices.unbind(dim=-1)
-        for frame in range(index_f.min().item(), index_f.max().item() + 1):
-            # Prepare this frame's indices and empty tokens for this frame.
-            frame_index_f = torch.full_like(frame_indices_lhw[:, :, :1], frame)
-            frame_indices = torch.cat((frame_index_f, frame_indices_lhw), dim=-1)
-            frame_x = torch.zeros((b, s, c), dtype=x.dtype, device=device)
+            # Decode one frame at a time.
+            index_f, index_l, _, _ = indices.unbind(dim=-1)
+            first_frame = index_f.min().item()
+            last_frame = index_f.max().item()
 
-            # Scatter the relevant tokens into the frame's token array.
-            scatter_by_index_(x, indices, frame_x, frame_indices, index_l == level)
+        for frame in range(first_frame, last_frame + 1):
+            with record_nvtx(f"autoencoder/decode_video_frame frame={frame}"):
+                # Prepare this frame's indices and empty tokens for this frame.
+                frame_index_f = torch.full_like(frame_indices_lhw[:, :, :1], frame)
+                frame_indices = torch.cat((frame_index_f, frame_indices_lhw), dim=-1)
+                frame_x = torch.zeros((b, s, c), dtype=x.dtype, device=device)
 
-            # Feed the tokens through the model.
-            frame_level = torch.full((b,), level, dtype=torch.int32, device=device)
-            frame_x = self(frame_x, frame_indices[:, :, 1:], frame_level)
+                # Scatter the relevant tokens into the frame's token array.
+                with record_nvtx("autoencoder/decode_video_scatter"):
+                    scatter_by_index_(
+                        x,
+                        indices,
+                        frame_x,
+                        frame_indices,
+                        index_l == level,
+                    )
 
-            # Unpatchify the tokens. Since the tokens have been ordered according to
-            # the patchify function's output, we can directly unpatchify here.
-            yield unpatchify(frame_x, self.cfg, 1)[0].cpu(), frame
+                # Feed the tokens through the model.
+                frame_level = torch.full(
+                    (b,),
+                    level,
+                    dtype=torch.int32,
+                    device=device,
+                )
+                frame_x = self(frame_x, frame_indices[:, :, 1:], frame_level)
+
+                # Unpatchify the tokens. Since the tokens have been ordered according to
+                # the patchify function's output, we can directly unpatchify here.
+                frame_image = unpatchify(frame_x, self.cfg, 1)[0].cpu()
+            yield frame_image, frame
 
     @property
     def hidden_channels(self) -> int:
@@ -340,37 +369,48 @@ class ModelAutoencoder(ConfigurableModel[ModelAutoencoderCfg, Batch, Batch, Batc
     ############
 
     def train_step(self, batch: Batch) -> TrainStepOutput:
-        _, _, _, h, w = batch["frames"].shape
-        assert (h, w) == self.cfg.image_shape
-        (images,) = batch["frames"].unbind(dim=1)
+        with record_nvtx("autoencoder/train_step"):
+            with record_nvtx("autoencoder/prepare_frames"):
+                _, _, _, h, w = batch["frames"].shape
+                assert (h, w) == self.cfg.image_shape
+                (images,) = batch["frames"].unbind(dim=1)
 
-        # Encode the image into multi-level latents.
-        patches, indices = patchify(images, self.cfg)
-        latents: Tensor = self.encoder(patches, indices)
+            # Encode the image into multi-level latents.
+            with record_nvtx("autoencoder/encode"):
+                patches, indices = patchify(images, self.cfg)
+                latents: Tensor = self.encoder(patches, indices)
 
-        # Pick a random level to keep.
-        b, _, _ = indices.shape
-        level = torch.randint(
-            0,
-            self.cfg.available_num_levels,
-            (b,),
-            device=latents.device,
-        )
-        latents = torch.where(indices[..., :1] == level[:, None, None], latents, 0)
+            # Pick a random level to keep.
+            with record_nvtx("autoencoder/sample_level"):
+                b, _, _ = indices.shape
+                level = torch.randint(
+                    0,
+                    self.cfg.available_num_levels,
+                    (b,),
+                    device=latents.device,
+                )
+                latents = torch.where(
+                    indices[..., :1] == level[:, None, None],
+                    latents,
+                    0,
+                )
 
-        # Decode using only the kept level.
-        patches_hat = self.decoder(latents, indices, level)
+            # Decode using only the kept level.
+            with record_nvtx("autoencoder/decode"):
+                patches_hat = self.decoder(latents, indices, level)
 
-        # Compute an MSE loss on all levels.
-        mse = F.mse_loss(patches, patches_hat, reduction="none")
-        mse = mse * 4 ** indices[:, :, 0, None, None, None]
-        mse = mse.mean()
+            # Compute an MSE loss on all levels.
+            with record_nvtx("autoencoder/mse_loss"):
+                mse = F.mse_loss(patches, patches_hat, reduction="none")
+                mse = mse * 4 ** indices[:, :, 0, None, None, None]
+                mse = mse.mean()
 
-        # Compute LPIPS on the highest-resolution level.
-        images_hat = unpatchify(patches_hat, self.cfg, limit=1)[0]
-        lpips: Tensor = self.lpips(images, images_hat, normalize=True).mean()
-        lpips = lpips * self.cfg.lpips_weight
-        return mse + lpips, {"loss_mse": mse.detach(), "loss_lpips": lpips.detach()}
+            # Compute LPIPS on the highest-resolution level.
+            with record_nvtx("autoencoder/lpips_loss"):
+                images_hat = unpatchify(patches_hat, self.cfg, limit=1)[0]
+                lpips: Tensor = self.lpips(images, images_hat, normalize=True).mean()
+                lpips = lpips * self.cfg.lpips_weight
+            return mse + lpips, {"loss_mse": mse.detach(), "loss_lpips": lpips.detach()}
 
     #################
     # Visualization #

@@ -141,13 +141,23 @@ def get_data_loader_vis(
 def get_data_loader_train(
     dataset_cfg: DatasetCfg,
     data_loader_cfg: DataLoaderSplitCfg,
+    *,
+    pin_memory: bool = False,
+    persistent_workers: bool = False,
+    prefetch_factor: int | None = None,
 ) -> DataLoaderWrapper:
     dataset = get_dataset(dataset_cfg, "train")
+    data_loader_kwargs = {}
+    if data_loader_cfg.num_workers > 0:
+        data_loader_kwargs["persistent_workers"] = persistent_workers
+        if prefetch_factor is not None:
+            data_loader_kwargs["prefetch_factor"] = prefetch_factor
     data_loader = StatefulDataLoader(
         dataset,
         batch_size=data_loader_cfg.per_device_batch_size,
         shuffle=False,
         num_workers=data_loader_cfg.num_workers,
+        pin_memory=pin_memory,
         sampler=DistributedSampler(
             dataset,
             drop_last=True,
@@ -156,6 +166,7 @@ def get_data_loader_train(
         ),
         worker_init_fn=worker_init_fn,
         drop_last=True,
+        **data_loader_kwargs,
     )
     return MultipleEpochWrapper(data_loader)
 
@@ -163,5 +174,10 @@ def get_data_loader_train(
 T = TypeVar("T", bound=dict)
 
 
-def to_device(batch: T, device: torch.device) -> T:
-    return tree_map(lambda x: x.to(device) if isinstance(x, Tensor) else x, batch)
+def to_device(batch: T, device: torch.device, non_blocking: bool = False) -> T:
+    return tree_map(
+        lambda x: x.to(device, non_blocking=non_blocking)
+        if isinstance(x, Tensor)
+        else x,
+        batch,
+    )

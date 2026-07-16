@@ -100,6 +100,136 @@ WORKSPACE=/path/to/diffusion/workspace torchrun --standalone --nproc_per_node=8 
 
 We recommend changing the experiment configurations to update the dataset and decoder locations rather than relying on command-line arguments.
 
+## Brev Nsight Profiling
+
+The repository includes a Brev setup helper that installs dependencies, prefers a
+recent NVIDIA Nsight Systems package, downloads a small profiling dataset when
+requested, and writes the environment variables used by the profiling commands.
+As of July 13, 2026, the setup script falls back to NVIDIA's
+`nsight-systems-2026.1.3_2026.1.3.425-1_amd64.deb` package if apt does not
+expose a newer versioned `nsight-systems-*` package.
+
+```bash
+chmod +x setup_brev.sh profile_brev.sh
+./profile_brev.sh --steps 100 --nproc 2
+```
+
+The setup helper downloads two small profiling datasets:
+
+- Raw Loopcraft Minecraft `.mp4` videos from `charatan/loopcraft/train_videos`,
+  then extracts them into `.frames` blobs for autoencoder training.
+- Precomputed Loopcraft latent `.pyramid` files plus the published autoencoder
+  decoder checkpoint for MilliVid training.
+
+That command runs setup, downloads the profiling assets, and then captures:
+
+1. Autoencoder training profile.
+2. MilliVid baseline training profile.
+3. MilliVid optimized training profile.
+
+If you want to do setup and sanity checks without running profiles yet, use:
+
+```bash
+./setup_brev.sh --download-profile-assets --profile-steps 100 --nproc 2
+
+source .venv/bin/activate
+source .brev_profile_env.sh
+
+"$NSYS_PATH" --version
+test -d "$MINECRAFT_VIDEO_DATASET" && echo "raw videos ok"
+test -d "$AUTOENCODER_DATASET" && echo "autoencoder dataset ok"
+test -f "$DECODER_CKPT" && echo "decoder ok"
+test -d "$LATENT_DATASET" && echo "dataset ok"
+```
+
+If setup has already completed and you only want to rerun profiles, use the same
+runner with `--skip-setup`. It will still download missing profiling assets
+unless you add `--offline`:
+
+```bash
+./profile_brev.sh --skip-setup --steps 100 --nproc 2
+```
+
+If you are using your own data instead of the downloaded profiling assets, set
+these after sourcing `.brev_profile_env.sh`:
+
+```bash
+export MINECRAFT_VIDEO_DATASET=/path/to/raw/video/dataset
+export AUTOENCODER_DATASET=/path/to/extracted/frame/dataset
+export DECODER_CKPT=/path/to/autoencoder/checkpoint.ckpt
+export LATENT_DATASET=/path/to/latent/dataset
+```
+
+Use fresh workspaces for each profile length, and disable the internal PyTorch
+profiler during Nsight runs with `training.profiling.enabled=false`.
+The autoencoder training profile uses the extracted Minecraft frame dataset:
+
+```bash
+mkdir -p "$PWD/runs/autoencoder_profile_100"
+
+MILLIVID_NVTX=1 \
+WANDB_MODE=disabled \
+WORKSPACE="$PWD/runs/autoencoder_profile_100" \
+"$NSYS_PATH" profile \
+  --trace=cuda-sw,nvtx --sample=none --cpuctxsw=none \
+  --cuda-event-trace=false --pytorch=none \
+  --output="$PWD/runs/autoencoder_profile_100/nsys_autoencoder" --force-overwrite=true \
+  torchrun --standalone --nproc_per_node=2 train.py \
+    +experiment=main_autoencoder \
+    "dataset.path=[$AUTOENCODER_DATASET]" \
+    data_loader.train.per_device_batch_size=8 \
+    training.num_steps=100 \
+    training.profiling.enabled=false \
+    wandb.mode=disabled \
+    on_existing_workspace=overwrite
+```
+
+The MilliVid baseline profile keeps the default runtime path:
+
+```bash
+mkdir -p "$PWD/runs/baseline_profile_100"
+
+MILLIVID_NVTX=1 \
+WANDB_MODE=disabled \
+WORKSPACE="$PWD/runs/baseline_profile_100" \
+"$NSYS_PATH" profile \
+  --trace=cuda-sw,nvtx --sample=none --cpuctxsw=none \
+  --cuda-event-trace=false --pytorch=none \
+  --output="$PWD/runs/baseline_profile_100/nsys_baseline" --force-overwrite=true \
+  torchrun --standalone --nproc_per_node=2 train.py \
+    +experiment=main_millivid \
+    "dataset.path=[$LATENT_DATASET]" \
+    "model.decoder_path=[$DECODER_CKPT]" \
+    training.num_steps=100 \
+    training.profiling.enabled=false \
+    wandb.mode=disabled \
+    on_existing_workspace=overwrite
+```
+
+The optimized profile enables the runtime changes under
+`training.optimizations.*`:
+
+```bash
+mkdir -p "$PWD/runs/optimized_profile_100"
+
+MILLIVID_NVTX=1 \
+WANDB_MODE=disabled \
+WORKSPACE="$PWD/runs/optimized_profile_100" \
+"$NSYS_PATH" profile \
+  --trace=cuda-sw,nvtx --sample=none --cpuctxsw=none \
+  --cuda-event-trace=false --pytorch=none \
+  --output="$PWD/runs/optimized_profile_100/nsys_optimized" --force-overwrite=true \
+  torchrun --standalone --nproc_per_node=2 train.py \
+    +experiment=main_millivid \
+    "dataset.path=[$LATENT_DATASET]" \
+    "model.decoder_path=[$DECODER_CKPT]" \
+    training.num_steps=100 \
+    training.profiling.enabled=false \
+    wandb.mode=disabled \
+    training.optimizations.enabled=true \
+    on_existing_workspace=overwrite
+```
+
 ## Useful Information for Extending MilliVid
 
 - [Experiment Configuration README:](config/experiment/README.md) Configurations for various models and ablations.

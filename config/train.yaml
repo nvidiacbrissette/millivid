@@ -23,11 +23,25 @@ training:
     load_dataset_state: true
     most_recent_to_keep: 5
   profiling:
-    # Profile for duration_steps every interval_steps starting at step offset_steps.
+    # Disable this when profiling with an external tool such as Nsight Systems.
+    enabled: true
+    # Internal torch.profiler schedule.
     wait: 10000
     warmup: 10
     active: 4
     skip_first: 10
+  optimizations:
+    # Enable from the command line with:
+    # training.optimizations.enabled=true
+    enabled: false
+    dataloader_pin_memory: true
+    dataloader_persistent_workers: true
+    dataloader_prefetch_factor: 4
+    non_blocking_device_transfer: true
+    metrics_log_interval_steps: 10
+    grad_stats_interval_steps: 50
+    disable_torch_profiler: true
+    torch_profiler_with_stack: false
   heartbeat_seconds: 10.0
   find_unused_parameters: false
 

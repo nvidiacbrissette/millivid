@@ -18,6 +18,7 @@ from .dataset import (
 from .image_io import prep_image
 from .model import ModelCfg, get_model
 from .model.model import ConfigurableModel
+from .profiling import record_nvtx
 from .trainer import WandbCfg
 
 
@@ -65,27 +66,31 @@ class Visualizer(Generic[C, TrainBatch, VisBatch, TestBatch]):
 
     @torch.no_grad()
     def vis_step(self, batch: VisBatch) -> None:
-        logging.info(f"Running visualization at step {self.step}.")
-        output = self.model.vis_step(batch)
+        with record_nvtx("vis/step"):
+            logging.info(f"Running visualization at step {self.step}.")
+            with record_nvtx("vis/model_vis_step"):
+                output = self.model.vis_step(batch)
 
-        logging.info("Passing visualizations to wandb.")
-        metrics = {
-            f"vis/{k}": v.mean().detach().cpu().float().numpy()
-            for k, v in output.metrics.items()
-        }
-        images = {
-            f"vis/{k}": [wandb.Image(prep_image(im)) for im in v]
-            for k, v in output.images.items()
-        }
-        wandb_videos = {}
-        for key, videos in output.videos.items():
-            for index, video in enumerate(videos):
-                wandb_videos[f"vis/{key}/{index}"] = wandb.Video(
-                    BytesIO(video),
-                    format="webm",
-                )
-        wandb.log({**metrics, **images, **wandb_videos}, self.step, commit=True)
-        logging.info("Done passing visualizations to wandb.")
+            logging.info("Passing visualizations to wandb.")
+            with record_nvtx("vis/format_outputs"):
+                metrics = {
+                    f"vis/{k}": v.mean().detach().cpu().float().numpy()
+                    for k, v in output.metrics.items()
+                }
+                images = {
+                    f"vis/{k}": [wandb.Image(prep_image(im)) for im in v]
+                    for k, v in output.images.items()
+                }
+                wandb_videos = {}
+                for key, videos in output.videos.items():
+                    for index, video in enumerate(videos):
+                        wandb_videos[f"vis/{key}/{index}"] = wandb.Video(
+                            BytesIO(video),
+                            format="webm",
+                        )
+            with record_nvtx("vis/wandb_log"):
+                wandb.log({**metrics, **images, **wandb_videos}, self.step, commit=True)
+            logging.info("Done passing visualizations to wandb.")
 
     ####################
     # Helper Functions #
@@ -93,8 +98,9 @@ class Visualizer(Generic[C, TrainBatch, VisBatch, TestBatch]):
 
     def run_visualization_loop(self):
         logging.info("Loading visualization batch.")
-        batch = next(self.vis_loader)
-        batch = to_device(batch, self.device)
+        with record_nvtx("vis/load_batch"):
+            batch = next(self.vis_loader)
+            batch = to_device(batch, self.device)
 
         while True:
             checkpoint_dir = self.workspace / "vis_checkpoints"
@@ -114,7 +120,8 @@ class Visualizer(Generic[C, TrainBatch, VisBatch, TestBatch]):
             _, path = sorted(checkpoints, reverse=True)[0]
 
             # Load the checkpoint.
-            self.load_checkpoint(path)
+            with record_nvtx("vis/load_checkpoint"):
+                self.load_checkpoint(path)
 
             # Run visualization for the step.
             with torch.autocast(

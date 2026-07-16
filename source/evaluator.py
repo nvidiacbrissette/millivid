@@ -10,6 +10,7 @@ from torch.utils.data import default_collate
 from .dataset import DataLoaderWrapper, DatasetCfg, Split, get_dataset, to_device
 from .model import ModelCfg, get_model
 from .model.model import ConfigurableModel, TestStepMetadata
+from .profiling import record_nvtx
 
 
 @dataclass(frozen=True)
@@ -52,20 +53,21 @@ class Evaluator(Generic[C, TrainBatch, VisBatch, TestBatch]):
         return self._model
 
     def load_model(self) -> None:
-        checkpoint_step = self.cfg.checkpoint_step
-        if checkpoint_step is None or isinstance(checkpoint_step, str):
-            return
-        for path in (self.workspace / "checkpoints").iterdir():
-            if not path.is_file():
-                continue
-            step = int(path.stem)
-            if step != checkpoint_step:
-                continue
-            checkpoint = torch.load(path)
-            self.model.load_state_dict(checkpoint["model"])
-            break
-        else:
-            raise ValueError(f"Checkpoint for step {checkpoint_step} not found.")
+        with record_nvtx("eval/load_model"):
+            checkpoint_step = self.cfg.checkpoint_step
+            if checkpoint_step is None or isinstance(checkpoint_step, str):
+                return
+            for path in (self.workspace / "checkpoints").iterdir():
+                if not path.is_file():
+                    continue
+                step = int(path.stem)
+                if step != checkpoint_step:
+                    continue
+                checkpoint = torch.load(path)
+                self.model.load_state_dict(checkpoint["model"])
+                break
+            else:
+                raise ValueError(f"Checkpoint for step {checkpoint_step} not found.")
 
     @torch.no_grad()
     def evaluate_example(
@@ -73,17 +75,21 @@ class Evaluator(Generic[C, TrainBatch, VisBatch, TestBatch]):
         keys: tuple[str, ...],
         results: tuple[BytesIO, ...],
     ) -> None:
-        indices = tuple(int(key[len("index_") :]) for key in keys)
-        with torch.autocast(device_type="cuda", enabled=True, dtype=torch.bfloat16):
-            batch = default_collate([self.dataset[index] for index in indices])
-            batch = to_device(batch, self.model.device)
-            metadata = TestStepMetadata(
-                run_id=self.run_id,
-                step=self.cfg.checkpoint_step,
-                workspace=self.workspace,
-                tag=self.cfg.tag,
-            )
-            self.model.test_step(batch, results, metadata)
+        with record_nvtx("eval/example"):
+            indices = tuple(int(key[len("index_") :]) for key in keys)
+            with torch.autocast(device_type="cuda", enabled=True, dtype=torch.bfloat16):
+                with record_nvtx("eval/collate_dataset"):
+                    batch = default_collate([self.dataset[index] for index in indices])
+                with record_nvtx("eval/to_device"):
+                    batch = to_device(batch, self.model.device)
+                metadata = TestStepMetadata(
+                    run_id=self.run_id,
+                    step=self.cfg.checkpoint_step,
+                    workspace=self.workspace,
+                    tag=self.cfg.tag,
+                )
+                with record_nvtx("eval/model_test_step"):
+                    self.model.test_step(batch, results, metadata)
 
     #################
     # Orchestration #

@@ -9,7 +9,7 @@ import torch
 import torch.distributed as dist
 import wandb
 from torch.nn.parallel import DistributedDataParallel as DDP
-from torch.profiler import profile, record_function
+from torch.profiler import profile
 
 from .dataset import (
     DataLoaderSplitCfg,
@@ -24,10 +24,12 @@ from .model import ModelCfg, get_model
 from .model.model import ConfigurableModel, TrainStepOutput
 from .optimizer import OptimizerCfg, build_optimizer
 from .preemption import PreemptionException, PreemptionManager
+from .profiling import nvtx_mark, record_nvtx
 
 
 @dataclass(frozen=True)
 class ProfilingCfg:
+    enabled: bool
     wait: int
     warmup: int
     active: int
@@ -43,6 +45,19 @@ class CheckpointingCfg:
 
 
 @dataclass(frozen=True)
+class OptimizationsCfg:
+    enabled: bool
+    dataloader_pin_memory: bool
+    dataloader_persistent_workers: bool
+    dataloader_prefetch_factor: int | None
+    non_blocking_device_transfer: bool
+    metrics_log_interval_steps: int | None
+    grad_stats_interval_steps: int | None
+    disable_torch_profiler: bool
+    torch_profiler_with_stack: bool
+
+
+@dataclass(frozen=True)
 class TrainingCfg:
     optimizer: OptimizerCfg
     warmup_steps: int
@@ -50,6 +65,7 @@ class TrainingCfg:
     vis_interval_steps: int
     checkpointing: CheckpointingCfg
     profiling: ProfilingCfg
+    optimizations: OptimizationsCfg
     heartbeat_seconds: float
     find_unused_parameters: bool
 
@@ -83,6 +99,17 @@ VisBatch = TypeVar("VisBatch", bound=dict)
 TestBatch = TypeVar("TestBatch", bound=dict)
 
 
+class NoOpProfiler:
+    def __enter__(self) -> "NoOpProfiler":
+        return self
+
+    def __exit__(self, *args) -> None:
+        return None
+
+    def step(self) -> None:
+        pass
+
+
 class Trainer(Generic[C, TrainBatch, VisBatch, TestBatch]):
     cfg: TrainingCfg
     workspace: Path
@@ -108,7 +135,14 @@ class Trainer(Generic[C, TrainBatch, VisBatch, TestBatch]):
             broadcast_buffers=False,
             find_unused_parameters=cfg.training.find_unused_parameters,
         )
-        self.train_loader = get_data_loader_train(cfg.dataset, cfg.data_loader.train)
+        opt = self.cfg.optimizations
+        self.train_loader = get_data_loader_train(
+            cfg.dataset,
+            cfg.data_loader.train,
+            pin_memory=opt.enabled and opt.dataloader_pin_memory,
+            persistent_workers=opt.enabled and opt.dataloader_persistent_workers,
+            prefetch_factor=opt.dataloader_prefetch_factor if opt.enabled else None,
+        )
         self.step = 0
 
         self.optimizer = build_optimizer(model, self.cfg.optimizer)
@@ -133,16 +167,30 @@ class Trainer(Generic[C, TrainBatch, VisBatch, TestBatch]):
             logging.info("Entering training loop.")
             with self.profiler as profiler:
                 while self.step < self.cfg.num_steps:
+                    next_step = self.step + 1
+                    collect_train_metrics = self.should_collect_train_metrics(next_step)
+                    collect_grad_stats = self.should_collect_grad_stats(next_step)
+                    nvtx_mark(f"train/step_start step={self.step}")
+
                     # Handle logging a heartbeat.
                     if is_rank_zero():
-                        heartbeat.step(self.step)
-                    profiler.step()
+                        with record_nvtx("train/heartbeat"):
+                            heartbeat.step(self.step)
+                    with record_nvtx("train/profiler_step"):
+                        profiler.step()
 
-                    with record_function("data loading"):
-                        batch = next(self.train_loader)
-                        batch = to_device(batch, self.device)
+                    with record_nvtx("train/data_loading"):
+                        with record_nvtx("train/data_loader_next"):
+                            batch = next(self.train_loader)
+                        with record_nvtx("train/to_device"):
+                            batch = to_device(
+                                batch,
+                                self.device,
+                                non_blocking=self.non_blocking_device_transfer,
+                            )
 
-                    self.optimizer.zero_grad()
+                    with record_nvtx("train/zero_grad"):
+                        self.optimizer.zero_grad()
 
                     train_metrics = {}
                     with torch.autocast(
@@ -150,21 +198,34 @@ class Trainer(Generic[C, TrainBatch, VisBatch, TestBatch]):
                         enabled=True,
                         dtype=torch.bfloat16,
                     ):
-                        with record_function("forward pass"):
+                        with record_nvtx("train/forward"):
                             train_step_output: TrainStepOutput = self.train_step(batch)
+                            pending_metrics = None
                             if isinstance(train_step_output, tuple):
                                 loss, metrics = train_step_output
-                                train_metrics |= gather_to_rank_zero(metrics)
+                                if collect_train_metrics:
+                                    if self.cfg.optimizations.enabled:
+                                        pending_metrics = metrics
+                                    else:
+                                        with record_nvtx("train/gather_metrics"):
+                                            train_metrics |= gather_to_rank_zero(
+                                                metrics
+                                            )
                             else:
                                 loss = train_step_output
-                            train_metrics["loss"] = loss.item()
+                            if (
+                                collect_train_metrics
+                                and not self.cfg.optimizations.enabled
+                            ):
+                                with record_nvtx("train/loss_item"):
+                                    train_metrics["loss"] = loss.item()
                             del train_step_output
 
-                    with record_function("backward pass"):
+                    with record_nvtx("train/backward"):
                         loss.backward()
 
                     # Run the optimizer step.
-                    with record_function("optimizer step"):
+                    with record_nvtx("train/optimizer_step"):
                         # Delay preemption during the optimizer step, since we don't
                         # want the model to be left in a half-updated state. Preemption
                         # is fine everywhere else.
@@ -173,36 +234,50 @@ class Trainer(Generic[C, TrainBatch, VisBatch, TestBatch]):
                             self.scheduler.step()
                             self.step += 1
 
+                    if collect_train_metrics and self.cfg.optimizations.enabled:
+                        if pending_metrics is not None:
+                            with record_nvtx("train/gather_metrics"):
+                                train_metrics |= gather_to_rank_zero(pending_metrics)
+                        with record_nvtx("train/loss_item"):
+                            train_metrics["loss"] = loss.item()
+
                     if self.should_run(self.cfg.checkpointing.save_interval_steps):
-                        self.save_checkpoint_to_workspace()
+                        with record_nvtx("train/checkpoint_save"):
+                            self.save_checkpoint_to_workspace()
 
                     # Log gradient statistics.
-                    with torch.no_grad():
-                        grad_norm = 0
-                        grad_num_nan = 0
-                        grad_num_inf = 0
-                        for p in self.model.parameters():
-                            if p.grad is not None:
-                                grad_norm += p.grad.norm(2).item() ** 2
-                                grad_num_nan += p.grad.isnan().sum().item()
-                                grad_num_inf += p.grad.isinf().sum().item()
-                        train_metrics |= {
-                            "grad_norm": grad_norm**0.5,
-                            "grad_num_nan": float(grad_num_nan),
-                            "grad_num_inf": float(grad_num_inf),
-                            "learning_rate": self.scheduler.get_last_lr()[0],
-                        }
+                    if collect_grad_stats:
+                        with torch.no_grad():
+                            with record_nvtx("train/grad_stats"):
+                                grad_norm = 0
+                                grad_num_nan = 0
+                                grad_num_inf = 0
+                                for p in self.model.parameters():
+                                    if p.grad is not None:
+                                        grad_norm += p.grad.norm(2).item() ** 2
+                                        grad_num_nan += p.grad.isnan().sum().item()
+                                        grad_num_inf += p.grad.isinf().sum().item()
+                                train_metrics |= {
+                                    "grad_norm": grad_norm**0.5,
+                                    "grad_num_nan": float(grad_num_nan),
+                                    "grad_num_inf": float(grad_num_inf),
+                                }
+                    if collect_train_metrics:
+                        train_metrics["learning_rate"] = self.scheduler.get_last_lr()[0]
 
                     # Write the train metrics.
-                    if is_rank_zero():
-                        train_metrics = {
-                            f"train/{k}": np.mean(v) for k, v in train_metrics.items()
-                        }
-                        wandb.log(train_metrics, self.step)
+                    if train_metrics and is_rank_zero():
+                        with record_nvtx("train/wandb_log"):
+                            train_metrics = {
+                                f"train/{k}": np.mean(v)
+                                for k, v in train_metrics.items()
+                            }
+                            wandb.log(train_metrics, self.step)
 
                     # Save a checkpoint for visualization, which runs on a separate job.
                     if self.should_run(self.cfg.vis_interval_steps):
-                        self.save_visualization_checkpoint()
+                        with record_nvtx("train/visualization_checkpoint"):
+                            self.save_visualization_checkpoint()
 
         except PreemptionException:
             # If your cluster gives you enough time to save a checkpoint before your job
@@ -219,7 +294,8 @@ class Trainer(Generic[C, TrainBatch, VisBatch, TestBatch]):
             return
 
         # Ensure that the checkpoint at step == num_steps isn't dropped.
-        self.save_checkpoint_to_workspace()
+        with record_nvtx("train/final_checkpoint_save"):
+            self.save_checkpoint_to_workspace()
 
     #################
     # Checkpointing #
@@ -344,8 +420,40 @@ class Trainer(Generic[C, TrainBatch, VisBatch, TestBatch]):
             return False
         return self.step % interval == 0
 
+    def should_run_at_step(self, step: int, interval: int | None) -> bool:
+        if interval is None or interval <= 0:
+            return False
+        return step % interval == 0 or step == self.cfg.num_steps
+
+    def should_collect_train_metrics(self, step: int) -> bool:
+        if not self.cfg.optimizations.enabled:
+            return True
+        return self.should_run_at_step(
+            step,
+            self.cfg.optimizations.metrics_log_interval_steps,
+        )
+
+    def should_collect_grad_stats(self, step: int) -> bool:
+        if not self.cfg.optimizations.enabled:
+            return True
+        return self.should_run_at_step(
+            step,
+            self.cfg.optimizations.grad_stats_interval_steps,
+        )
+
     @property
-    def profiler(self) -> profile:
+    def non_blocking_device_transfer(self) -> bool:
+        opt = self.cfg.optimizations
+        return opt.enabled and opt.non_blocking_device_transfer
+
+    @property
+    def profiler(self) -> profile | NoOpProfiler:
+        opt = self.cfg.optimizations
+        if not self.cfg.profiling.enabled:
+            return NoOpProfiler()
+        if opt.enabled and opt.disable_torch_profiler:
+            return NoOpProfiler()
+
         return profile(
             activities=[
                 torch.profiler.ProfilerActivity.CPU,
@@ -361,7 +469,7 @@ class Trainer(Generic[C, TrainBatch, VisBatch, TestBatch]):
             ),
             on_trace_ready=self.on_trace_ready,
             profile_memory=False,
-            with_stack=True,
+            with_stack=not opt.enabled or opt.torch_profiler_with_stack,
             record_shapes=False,
         )
 
